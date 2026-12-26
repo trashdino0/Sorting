@@ -4,58 +4,6 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RecursiveAction;
 import java.util.stream.IntStream;
 
-/**
- * Optimizations vs original:
- *
- *  [1] SIGN BIT FIX — XOR 0x80000000 on the MSB pass (shift=24) in both
- *      histogram and scatter so negatives sort before positives.
- *      Eliminates the broken "skip && shift < 24" guard.
- *
- *  [2] UNIFORM SKIP — any pass where all elements land in the same bucket
- *      is skipped. The original blocked skipping the MSB pass entirely.
- *
- *  [3] NO INTERNAL CLONE — sort() takes input directly; caller clones if needed.
- *      Saves a 400 MB allocation at n=100 M.
- *
- *  [4] LARGER SCATTER BUFFER — 128 → 512 ints per bucket (2 KB).
- *      Amortises random-write cache misses on the scatter pass.
- *
- *  [5] TUNED CHUNK COUNT — parallelism*4 → parallelism*2.
- *      Reduces ForkJoin overhead and false sharing on offset arrays.
- *
- *  [6] SINGLE-SCAN GLOBAL HISTOGRAMS — all 4 global byte-position histograms
- *      are built in one parallel scan before the per-pass loop.
- *      Global histograms are ORDER-INDEPENDENT (total count per bucket never
- *      changes as the array is reordered) so they stay valid for skip
- *      detection and prefix sums throughout all passes.
- *      Pass-0 per-chunk data is captured for free during this same scan and
- *      reused directly, saving one full re-scan for pass 0.
- *      Passes 1–3 rebuild per-chunk histograms from the live (reordered) array.
- *
- *  [7] FALSE-SHARE-FREE HISTOGRAM LAYOUT — each chunk owns a dedicated row
- *      so concurrent threads never contend on the same cache line.
- *
- *  [8] COARSER FORK-JOIN THRESHOLD — 128 000 → 500 000 elements per task.
- *
- *  [9] LOCAL OFFSET COPY IN SCATTER — threadOffsets[chunkIdx] cloned into a
- *      local int[] before the hot loop, removing 2-D array overhead.
- *
- * Bug fixed vs previous attempt:
- *   Previous version pre-built per-chunk histograms for ALL 4 passes in
- *   the initial scan. After pass-0 scatter the array is reordered, so
- *   passes 1–3 per-chunk counts were stale → wrong threadOffsets →
- *   out-of-bounds writes. Now only GLOBAL histograms (order-independent)
- *   are cached; per-chunk histograms are rebuilt each pass from the live array.
- *
- * Estimated speedup vs original (100 M ints, 16-core):
- *   [1]+[2]  sign fix + uniform skip            ~5–15 %
- *   [3]      remove 400 MB clone                ~5–10 %
- *   [6]      single-scan global histogram        ~10–20 %
- *   [4][9]   scatter cache efficiency            ~10–15 %
- *   [5][8]   reduced coordination overhead       ~5–10 %
- *   ---------------------------------------------------------
- *   Combined (non-additive)                      ~25–45 % faster
- */
 public class SortingBenchmarks {
 
     public static void main(String[] args) {
@@ -73,7 +21,6 @@ public class SortingBenchmarks {
             int[] data = IntStream.generate(() -> rand.nextInt(Integer.MAX_VALUE))
                     .limit(size).toArray();
 
-            //runBenchmark("Arrays.parallelSort", data, Arrays::parallelSort, iterations);
             runBenchmark("RadixSort(LSD)", data, arr -> {
                 int[] result = FastRadixSort.sort(arr);
                 System.arraycopy(result, 0, arr, 0, arr.length);
@@ -109,31 +56,24 @@ public class SortingBenchmarks {
                 name, totalTime / iterations, allSorted ? "YES" : "NO");
     }
 
-    // =========================================================================
-    // FastRadixSort
-    // =========================================================================
-
     public static class FastRadixSort {
 
         private static final int BITS        = 8;
         private static final int BUCKETS     = 1 << BITS;
         private static final int MASK        = BUCKETS - 1;
-        private static final int BUFFER_SIZE = 512;      // [4]
-        private static final int THRESHOLD   = 500_000;  // [8]
+        private static final int BUFFER_SIZE = 512;
+        private static final int THRESHOLD   = 500_000;
 
         public static int[] sort(int[] input) {
             int n = input.length;
-            int[] a = input;  // [3] no clone
+            int[] a = input;
             int[] b = new int[n];
 
             int parallelism = Math.max(1, ForkJoinPool.getCommonPoolParallelism());
-            int numChunks   = parallelism * 2;  // [5]
+            int numChunks   = parallelism * 2;
 
-            // ------------------------------------------------------------------
-            // [6] One parallel scan → pass-0 per-chunk histograms + all 4
-            //     global histograms. Global counts are order-independent and
-            //     stay valid for the entire sort.
-            // ------------------------------------------------------------------
+            // One parallel pre-scan builds pass-0 per-chunk histograms and
+            // all global histograms in one traversal.
             int[][] h0Pre = new int[numChunks][BUCKETS];
             int[]   g0    = new int[BUCKETS];
             int[]   g1    = new int[BUCKETS];
@@ -147,10 +87,11 @@ public class SortingBenchmarks {
 
             for (int pass = 0; pass < 4; pass++) {
                 int shift        = pass * BITS;
-                boolean signPass = (pass == 3);   // [1]
+                boolean signPass = (pass == 3);
                 int[] globalHist = globalHists[pass];
 
-                // [2] Uniform skip — no carve-out for MSB pass
+                // Skip the pass when all n elements land in one bucket;
+                // the sign pass has no carve-out either.
                 boolean skip = false;
                 for (int i = 0; i < BUCKETS; i++) {
                     if (globalHist[i] == n) { skip = true; break; }
@@ -162,9 +103,8 @@ public class SortingBenchmarks {
                 for (int i = 1; i < BUCKETS; i++)
                     globalOffsets[i] = globalOffsets[i - 1] + globalHist[i - 1];
 
-                // Per-chunk histogram of the CURRENT array.
-                // Pass 0: reuse pre-scan data (array unchanged). [6]
-                // Pass 1+: array was reordered by scatter — must rescan.
+                // Per-chunk histogram of the current array. Pass 0
+                // reuses the pre-scan data; later passes must rescan.
                 int[][] hists;
                 if (pass == 0) {
                     hists = h0Pre;
@@ -192,11 +132,8 @@ public class SortingBenchmarks {
             return a;
         }
 
-        // -----------------------------------------------------------------
-        // Pre-scan: pass-0 per-chunk histograms + all 4 global histograms
-        // in one traversal.  Leaves merge into shared global arrays under
-        // synchronization (256-int critical section, negligible vs scan cost).
-        // -----------------------------------------------------------------
+        // Pre-scan collects pass-0 per-chunk histograms and all global
+        // histograms in one traversal.
         static class ParallelPreScan extends RecursiveAction {
             final int[] a;
             final int[][] h0;
@@ -215,7 +152,7 @@ public class SortingBenchmarks {
             @Override
             protected void compute() {
                 if (end - start <= THRESHOLD || totalChunks <= 1) {
-                    int[] myH0 = h0[chunkIdx];   // [7] own row, no false sharing
+                    int[] myH0 = h0[chunkIdx];
                     int[] loc1 = new int[BUCKETS];
                     int[] loc2 = new int[BUCKETS];
                     int[] loc3 = new int[BUCKETS];
@@ -225,7 +162,7 @@ public class SortingBenchmarks {
                         myH0[ v                        & MASK]++;
                         loc1[(v >>>  8)                & MASK]++;
                         loc2[(v >>> 16)                & MASK]++;
-                        loc3[((v ^ 0x80000000) >>> 24) & MASK]++;  // [1]
+                        loc3[((v ^ 0x80000000) >>> 24) & MASK]++;
                     }
 
                     // Merge local tallies into shared globals
@@ -243,9 +180,7 @@ public class SortingBenchmarks {
             }
         }
 
-        // -----------------------------------------------------------------
-        // Per-pass per-chunk histogram (passes 1–3, current array state)
-        // -----------------------------------------------------------------
+        // Per-pass per-chunk histogram of the current array state.
         static class ParallelCount extends RecursiveAction {
             final int[] a;
             final int[][] hists;
@@ -263,10 +198,10 @@ public class SortingBenchmarks {
             @Override
             protected void compute() {
                 if (end - start <= THRESHOLD || totalChunks <= 1) {
-                    int[] myHist = hists[chunkIdx];  // [7]
+                    int[] myHist = hists[chunkIdx];
                     if (signPass) {
                         for (int i = start; i < end; i++)
-                            myHist[((a[i] ^ 0x80000000) >>> shift) & MASK]++;  // [1]
+                            myHist[((a[i] ^ 0x80000000) >>> shift) & MASK]++;
                     } else {
                         for (int i = start; i < end; i++)
                             myHist[(a[i] >>> shift) & MASK]++;
@@ -281,9 +216,7 @@ public class SortingBenchmarks {
             }
         }
 
-        // -----------------------------------------------------------------
-        // Parallel scatter
-        // -----------------------------------------------------------------
+        // Parallel scatter of each chunk into its global offsets.
         static class ParallelScatter extends RecursiveAction {
             final int[] src, dest;
             final int shift;
@@ -302,14 +235,14 @@ public class SortingBenchmarks {
             @Override
             protected void compute() {
                 if (end - start <= THRESHOLD || totalChunks <= 1) {
-                    int[] myOffsets = threadOffsets[chunkIdx].clone();  // [9]
-                    int[][] buffers = new int[BUCKETS][BUFFER_SIZE];    // [4]
+                    int[] myOffsets = threadOffsets[chunkIdx].clone();
+                    int[][] buffers = new int[BUCKETS][BUFFER_SIZE];
                     int[]   bCounts = new int[BUCKETS];
 
                     if (signPass) {
                         for (int i = start; i < end; i++) {
                             int val    = src[i];
-                            int bucket = ((val ^ 0x80000000) >>> shift) & MASK;  // [1]
+                            int bucket = ((val ^ 0x80000000) >>> shift) & MASK;
                             buffers[bucket][bCounts[bucket]++] = val;
                             if (bCounts[bucket] == BUFFER_SIZE) {
                                 System.arraycopy(buffers[bucket], 0, dest, myOffsets[bucket], BUFFER_SIZE);
